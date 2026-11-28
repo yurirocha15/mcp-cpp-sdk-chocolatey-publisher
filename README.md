@@ -10,7 +10,9 @@ the final protected, no-checkout push job.
 A `PREPARING` claim left by an interrupted run is resumed only by a retry that
 carries the identical request identity (including `request_uuid`); a claim for
 any different request or package fails closed and needs manual reconciliation.
-A completed identical claim skips publication. Public
+A completed identical claim skips publication. A daily job, which can also
+be run by hand, closes each `SUBMITTED` claim once the community feed shows
+its version as `Approved`; claims in any other state stay open. Public
 configuration policy is declared without operator IDs, fingerprints,
 credentials, or provisioning evidence.
 

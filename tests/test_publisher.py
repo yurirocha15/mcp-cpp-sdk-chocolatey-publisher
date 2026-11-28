@@ -275,6 +275,18 @@ class WorkflowPolicyTests(unittest.TestCase):
         self.assertNotIn("<<'PY'", self.workflow)
         self.assertNotIn("refs/heads/main", self.workflow)
 
+    def test_moderation_workflow_is_scheduled_and_credential_free(self) -> None:
+        workflow = (WORKFLOWS / "close-approved.yml").read_text(encoding="utf-8")
+        triggers = workflow.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertIn("  schedule:\n", triggers)
+        self.assertIn("  workflow_dispatch:\n", triggers)
+        self.assertNotIn("inputs:", triggers)
+        self.assertNotIn("secrets.", workflow)
+        self.assertNotIn("environment:", workflow)
+        self.assertEqual(workflow.count("issues: write"), 1)
+        self.assertIn("run_publisher_tool.py moderation", workflow)
+        self.assertNotIn("group: chocolatey-publishing", workflow)
+
 
 class SecretScanTests(unittest.TestCase):
     def test_detector_recognizes_each_forbidden_shape(self) -> None:

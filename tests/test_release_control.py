@@ -12,6 +12,12 @@ from unittest.mock import patch
 from uuid import NAMESPACE_URL, uuid5
 
 from publisher.github_api import GitHubApiError, require_gh_version
+from publisher.moderation import (
+    ModerationError,
+    close_approved,
+    fetch_feed_status,
+    parse_feed_status,
+)
 from publisher.submission import (
     SubmissionError,
     claim_body,
@@ -20,6 +26,7 @@ from publisher.submission import (
     prepare_handoff,
     record_claim,
     sha256,
+    submitted_claim_version,
 )
 from publisher.verify_release import _verify_publication_contract
 from publisher.verify_source import (
@@ -478,6 +485,141 @@ class SubmissionStateTests(unittest.TestCase):
                 package_sha256="a" * 64,
             )
         self.assertIn('"state":"SUBMITTED"', api.body)
+
+
+def feed_entry(package: str, version: str, status: str) -> bytes:
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        '<entry xmlns="http://www.w3.org/2005/Atom"'
+        ' xmlns:d="http://schemas.microsoft.com/ado/2007/08/dataservices"'
+        ' xmlns:m="http://schemas.microsoft.com/ado/2007/08/dataservices/metadata">'
+        f"<id>https://community.chocolatey.org/api/v2/Packages(Id='{package}',Version='{version}')</id>"
+        f'<title type="text">{package}</title>'
+        f"<m:properties><d:Version>{version}</d:Version>"
+        f"<d:PackageStatus>{status}</d:PackageStatus></m:properties>"
+        "</entry>"
+    ).encode("utf-8")
+
+
+class ModerationTests(unittest.TestCase):
+    def identity(self, version: str = "0.2.0") -> dict[str, str]:
+        value = dispatch()
+        value["source_tag"] = f"v{version}"
+        return claim_identity(
+            value,
+            package_name=f"mcp-cpp-sdk.{version}.nupkg",
+            package_sha256="a" * 64,
+        )
+
+    def test_submitted_claim_names_its_version(self) -> None:
+        body = claim_body(self.identity(), "SUBMITTED")
+        self.assertEqual(submitted_claim_version(body), "0.2.0")
+
+    def test_preparing_claim_has_no_version_to_close(self) -> None:
+        body = claim_body(self.identity(), "PREPARING")
+        self.assertIsNone(submitted_claim_version(body))
+
+    def test_edited_claim_fails_closed(self) -> None:
+        body = claim_body(self.identity(), "SUBMITTED") + "edited\n"
+        with self.assertRaises(SubmissionError):
+            submitted_claim_version(body)
+        renamed = claim_body(self.identity(), "SUBMITTED").replace(
+            "version=0.2.0", "version=0.3.0"
+        )
+        with self.assertRaises(SubmissionError):
+            submitted_claim_version(renamed)
+
+    def test_feed_status_is_read_from_the_exact_entry(self) -> None:
+        self.assertEqual(
+            parse_feed_status(feed_entry("mcp-cpp-sdk", "0.2.0", "Approved"), "0.2.0"),
+            "Approved",
+        )
+        self.assertEqual(
+            parse_feed_status(feed_entry("mcp-cpp-sdk", "0.2.0", "Submitted"), "0.2.0"),
+            "Submitted",
+        )
+        for document in (
+            feed_entry("other-package", "0.2.0", "Approved"),
+            feed_entry("mcp-cpp-sdk", "0.3.0", "Approved"),
+            feed_entry("mcp-cpp-sdk", "0.2.0", ""),
+            b"<entry",
+        ):
+            with self.assertRaises(ModerationError):
+                parse_feed_status(document, "0.2.0")
+
+    def test_feed_request_needs_a_stable_version(self) -> None:
+        for version in ("0.2.0-rc.1", "0.2.0')", ""):
+            with self.assertRaises(ModerationError):
+                fetch_feed_status(version)
+
+    def test_only_approved_submitted_claims_are_closed(self) -> None:
+        issues = [
+            {"number": 7, "body": claim_body(self.identity("0.2.0"), "SUBMITTED")},
+            {"number": 9, "body": claim_body(self.identity("0.3.0"), "SUBMITTED")},
+            {"number": 10, "body": claim_body(self.identity("0.4.0"), "PREPARING")},
+            {"number": 11, "body": "not a claim", "pull_request": {}},
+        ]
+        statuses = {"0.2.0": "Approved", "0.3.0": "Submitted"}
+        calls: list[tuple[str, str, object]] = []
+
+        def api(method, endpoint, payload=None):
+            calls.append((method, endpoint, payload))
+            if method == "PATCH":
+                return {"number": 7, "state": "closed"}
+            return {"id": 1}
+
+        report, errors = close_approved(issues, api, statuses.__getitem__)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            report,
+            [
+                "#7: mcp-cpp-sdk 0.2.0 is Approved, closed",
+                "#9: mcp-cpp-sdk 0.3.0 is Submitted, left open",
+                "#10: PREPARING, left open",
+            ],
+        )
+        self.assertEqual(
+            calls,
+            [
+                (
+                    "POST",
+                    f"repos/{PUBLISHER}/issues/7/comments",
+                    {
+                        "body": "mcp-cpp-sdk 0.2.0 is approved on the Chocolatey "
+                        "Community Repository."
+                    },
+                ),
+                (
+                    "PATCH",
+                    f"repos/{PUBLISHER}/issues/7",
+                    {"state": "closed", "state_reason": "completed"},
+                ),
+            ],
+        )
+
+    def test_unreadable_claims_are_reported_and_others_still_closed(self) -> None:
+        issues = [
+            {"number": 8, "body": "edited claim"},
+            {"number": 7, "body": claim_body(self.identity("0.2.0"), "SUBMITTED")},
+        ]
+
+        def api(method, endpoint, payload=None):
+            return {"state": "closed"} if method == "PATCH" else {"id": 1}
+
+        report, errors = close_approved(issues, api, lambda version: "Approved")
+        self.assertEqual(report, ["#7: mcp-cpp-sdk 0.2.0 is Approved, closed"])
+        self.assertEqual(len(errors), 1)
+        self.assertTrue(errors[0].startswith("#8: "))
+
+    def test_unconfirmed_close_is_an_error(self) -> None:
+        issues = [{"number": 7, "body": claim_body(self.identity(), "SUBMITTED")}]
+
+        def api(method, endpoint, payload=None):
+            return {"state": "open"} if method == "PATCH" else {"id": 1}
+
+        report, errors = close_approved(issues, api, lambda version: "Approved")
+        self.assertEqual(report, [])
+        self.assertEqual(errors, ["#7: closing the issue was not confirmed"])
 
 
 if __name__ == "__main__":
