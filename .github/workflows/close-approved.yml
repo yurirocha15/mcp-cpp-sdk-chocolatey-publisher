@@ -1,0 +1,31 @@
+name: close-approved-submissions
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chocolatey-moderation
+  cancel-in-progress: false
+
+jobs:
+  close-approved:
+    name: close the claims of approved versions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout the claim tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Close each submitted claim whose version Chocolatey approved
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I -S run_publisher_tool.py moderation

@@ -10,6 +10,7 @@ import sys
 
 MODULES = frozenset(
     {
+        "moderation",
         "submission",
         "validate_dispatch",
         "verify_release",

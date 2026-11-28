@@ -169,6 +169,27 @@ def _parse_claim(body: str, identity: Mapping[str, str]) -> str:
     return state
 
 
+def submitted_claim_version(body: str) -> str | None:
+    """Return the version of a canonical SUBMITTED claim, or None if PREPARING."""
+
+    prefix = "<!-- chocolatey-submission-json\n"
+    suffix = "\nchocolatey-submission-json -->"
+    if body.count(prefix) != 1 or body.count(suffix) != 1:
+        raise SubmissionError("submission claim is malformed")
+    encoded = body.split(prefix, 1)[1].split(suffix, 1)[0]
+    value = json.loads(encoded, object_pairs_hook=strict_pairs)
+    identity = value.get("identity") if isinstance(value, dict) else None
+    if (
+        not isinstance(identity, dict)
+        or set(identity) != CLAIM_IDENTITY_FIELDS
+        or any(not isinstance(field, str) for field in identity.values())
+    ):
+        raise SubmissionError("submission claim identity is malformed")
+    if _parse_claim(body, identity) != "SUBMITTED":
+        return None
+    return identity["source_tag"][1:]
+
+
 def decide_claim(
     issues: Sequence[object], identity: Mapping[str, str]
 ) -> ClaimDecision:
